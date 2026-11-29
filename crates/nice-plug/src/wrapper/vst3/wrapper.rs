@@ -40,6 +40,7 @@ use vst3::Steinberg::{
 use vst3::{Class, ComRef};
 use widestring::U16CStr;
 
+use super::bus_layout::{self, LayoutMatch};
 use super::inner::{ProcessEvent, WrapperInner};
 use super::note_expressions;
 use super::util::{VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START, u16strlcpy};
@@ -831,78 +832,35 @@ impl<P: Vst3Plugin> IAudioProcessorTrait for Wrapper<P> {
         }
 
         // nice-plug no longer supports flexible IO layouts. Instead we'll try to find an audio IO
-        // layout that matches the host's requested layout.
-        let matching_layout = P::AUDIO_IO_LAYOUTS
-            .iter()
-            .find(|layout| {
-                // If the number of ports/busses doesn't match then we can immediately discard the
-                // layout. VST3 doesn't allow for optional switchable ports like CLAP does. Only the
-                // channel counts can change.
-                let num_layout_ins = if layout.main_input_channels.is_some() {
-                    1
-                } else {
-                    0
-                } + layout.aux_input_ports.len();
-                let num_layout_outs = if layout.main_output_channels.is_some() {
-                    1
-                } else {
-                    0
-                } + layout.aux_output_ports.len();
-                if num_ins as usize != num_layout_ins || num_outs as usize != num_layout_outs {
-                    return false;
-                }
+        // layout that matches the host's requested layout. See `bus_layout::match_layout()`.
+        //
+        // SAFETY: the VST3 contract has `inputs` point to `num_ins` and `outputs` to `num_outs`
+        // speaker arrangements, both pointers are checked for null above, and the counts are
+        // non-negative. An empty slice is built without touching the pointer.
+        let ins: &[SpeakerArrangement] = if num_ins == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(inputs, num_ins as usize) }
+        };
+        let outs: &[SpeakerArrangement] = if num_outs == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(outputs, num_outs as usize) }
+        };
 
-                // NOTE: We completely ignore the speaker arrangements and only look at the channel
-                //       counts here. This may cause issues at some point, but it works for now.
-                let has_main_input = layout.main_input_channels.is_some();
-                let aux_input_start_idx = if has_main_input { 0 } else { 1 };
-                if has_main_input
-                    && unsafe {
-                        (*inputs).count_ones() != layout.main_input_channels.unwrap().get()
-                    }
-                {
-                    return false;
-                }
-                for (aux_input_idx, channel_count) in layout.aux_input_ports.iter().enumerate() {
-                    if unsafe {
-                        (*inputs.add(aux_input_idx + aux_input_start_idx)).count_ones()
-                            != channel_count.get()
-                    } {
-                        return false;
-                    }
-                }
-
-                let has_main_output = layout.main_output_channels.is_some();
-                let aux_output_start_idx = if has_main_output { 0 } else { 1 };
-                if unsafe {
-                    (*outputs).count_ones()
-                        != layout
-                            .main_output_channels
-                            .map(NonZeroU32::get)
-                            .unwrap_or_default()
-                } {
-                    return false;
-                }
-                for (aux_output_idx, channel_count) in layout.aux_output_ports.iter().enumerate() {
-                    if unsafe {
-                        (*outputs.add(aux_output_idx + aux_output_start_idx)).count_ones()
-                            != channel_count.get()
-                    } {
-                        return false;
-                    }
-                }
-
-                true
-            })
-            .copied();
-
-        match matching_layout {
-            Some(layout) => {
+        match bus_layout::match_layout(P::AUDIO_IO_LAYOUTS, ins, outs) {
+            Some((layout, layout_match)) => {
                 // This layout is used from hereon onwards, at least until this function is called
                 // again
                 self.inner.current_audio_io_layout.store(layout);
 
-                kResultOk
+                match layout_match {
+                    LayoutMatch::Exact => kResultOk,
+                    // The VST3 contract: a plugin that does not accept the arrangements but
+                    // adapted its own busses to them returns `kResultFalse`. The host re-reads
+                    // the busses with `getBusInfo()` / `getBusArrangement()`.
+                    LayoutMatch::Adapted => kResultFalse,
+                }
             }
             None => kResultFalse,
         }

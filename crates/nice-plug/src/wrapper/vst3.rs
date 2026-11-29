@@ -1,6 +1,7 @@
 #[macro_use]
 mod util;
 
+mod bus_layout;
 mod context;
 mod factory;
 mod inner;
